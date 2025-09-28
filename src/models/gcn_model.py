@@ -9,17 +9,51 @@ from tqdm import tqdm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import ResGatedGraphConv
+from torch_geometric.nn import ResGatedGraphConv, SAGEConv, GATConv
 from torch_geometric.data import DataLoader
 from torch_geometric.data import Batch
 import matplotlib.pyplot as plt
-
+from time import time
 
 sys.path.append("C:/Users/Administrator/PycharmProjects/position-id-gnn")
 from src.utils.helpers import read_json, save_json, avg_lst
 
+class GNNposID_GAT(nn.Module):
+    def __init__(self, in_dim, hidden_dim, out_dim,
+                 num_layers, dropout, edge_attr_dim=None,
+                 use_known_onehot=True, known_onehot_dim=None,
+                 heads=4):
+        """
+        Multi-layer Graph Attention Network (GAT).
+        - edge_attr_dim: ignored (GATConv does not use edge features directly)
+        - use_known_onehot: whether the forward expects known one-hot appended to x
+        - known_onehot_dim: when using known one-hot, pass the size (==num_classes)
+        - heads: number of attention heads
+        """
+        super().__init__()
+        self.use_known_onehot = use_known_onehot
+        self.dropout = dropout
+        first_in = in_dim
+        if use_known_onehot:
+            first_in += known_onehot_dim
+        self.input_lin = nn.Linear(first_in, hidden_dim)
+        self.convs = nn.ModuleList()
+        for i in range(num_layers): self.convs.append(GATConv(hidden_dim, hidden_dim // heads, heads=heads, dropout=dropout))
+        self.mlp = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2),nn.ReLU(),nn.Dropout(self.dropout),nn.Linear(hidden_dim // 2, out_dim))
 
-class GNNposID(nn.Module):
+    def forward(self, data: Batch):
+        x, edge_index = data.x, data.edge_index
+        x = self.input_lin(x)
+        x = F.relu(x)
+        for conv in self.convs:
+            x_res = x
+            x = conv(x, edge_index)   # GAT ignores edge_attr
+            x = F.relu(x + x_res)     # residual + nonlinearity
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        out = self.mlp(x)
+        return out
+
+class GNNposIDResGAT(nn.Module):
     def __init__(self, in_dim, hidden_dim, out_dim,
                  num_layers, dropout, edge_attr_dim=3,
                  use_known_onehot=True, known_onehot_dim=None):
@@ -39,22 +73,12 @@ class GNNposID(nn.Module):
         self.input_lin = nn.Linear(first_in, hidden_dim)
         self.convs = nn.ModuleList()
         for i in range(num_layers):
-            # ResGatedGraphConv(in_channels, out_channels, edge_dim=None)
             self.convs.append(ResGatedGraphConv(hidden_dim, hidden_dim, edge_dim=edge_attr_dim))
-        # final classifier applied per-node
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(hidden_dim // 2, out_dim)
-        )
+        self.mlp = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2),nn.ReLU(),nn.Dropout(self.dropout),nn.Linear(hidden_dim // 2, out_dim))
 
     def forward(self, data: Batch):
-        # data.x: [total_nodes, in_dim (+ known_onehot if provided already)]
         x, edge_index = data.x, data.edge_index
         edge_attr = getattr(data, "edge_attr", None)
-
-        # input linear (works for batched graphs)
         x = self.input_lin(x)
         x = F.relu(x)
         for conv in self.convs:
@@ -65,8 +89,40 @@ class GNNposID(nn.Module):
                 x = conv(x, edge_index)
             x = F.relu(x + x_res)   # residual connect + nonlinearity
             x = F.dropout(x, p=self.dropout, training=self.training)
-
         out = self.mlp(x)   # logits per node
+        return out
+    
+class GNNposIDSAGE(nn.Module):
+    def __init__(self, in_dim, hidden_dim, out_dim,
+                 num_layers, dropout,
+                 use_known_onehot=True, known_onehot_dim=None):
+        """
+        GraphSAGE-based GNN.
+        - Does not use edge_attr (SAGEConv ignores it).
+        - Same structure as ResGated version (residual, dropout, MLP).
+        """
+        super().__init__()
+        self.use_known_onehot = use_known_onehot
+        self.dropout = dropout
+        first_in = in_dim
+        if use_known_onehot:
+            first_in += known_onehot_dim
+        self.input_lin = nn.Linear(first_in, hidden_dim)
+        self.convs = nn.ModuleList()
+        for i in range(num_layers):
+            self.convs.append(SAGEConv(hidden_dim, hidden_dim))
+        self.mlp = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2),nn.ReLU(),nn.Dropout(self.dropout),nn.Linear(hidden_dim // 2, out_dim))
+
+    def forward(self, data: Batch):
+        x, edge_index = data.x, data.edge_index
+        x = self.input_lin(x)
+        x = F.relu(x)
+        for conv in self.convs:
+            x_res = x
+            x = conv(x, edge_index)
+            x = F.relu(x + x_res)  
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        out = self.mlp(x)   
         return out
 
 def inject_known_roles(batch, known_prob, out_dim):
@@ -96,9 +152,9 @@ def compute_node_loss_and_acc(logits, labels):
     acc = (preds == labels_v).float().mean().item()
     return loss, acc, int(valid_mask.sum().item())
 
-def train_model(model, train_dl, valid_dl, test_dl,
+def train_model(model, train_dl, valid_dl, test_dl,adjust_learning_rate,
                 in_dim, out_dim, epochs, lr, weight_decay,device,
-                model_path="checkpoints", outputs_path="checkpoints", model_name="model"):
+                model_path="checkpoints", outputs_path="checkpoints", model_name="model", forced_known_prob=None):
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     best_val_acc = 0.0
     best_val_loss = 100000.0
@@ -106,14 +162,16 @@ def train_model(model, train_dl, valid_dl, test_dl,
     best_val_loss_state = None
     train_history = []
     for epoch in range(1, epochs + 1):
-        # sample known probability for this epoch between 0 and 0.8
-        known_prob = random.random() * 0.8
+        st = time()
+        lr = adjust_learning_rate(optimizer, epoch)
+        if forced_known_prob is not None: known_prob = forced_known_prob
+        else: known_prob = random.random() * 0.8
         model.train()
         running_loss = 0.0
         running_acc = 0.0
         total_nodes = 0
 
-        pbar = tqdm(train_dl, desc=f"Epoch {epoch} (known_prob={known_prob:.2f})", leave=False)
+        pbar = tqdm(train_dl, desc=f"Epoch {epoch} (known_prob={known_prob:.2f}) - learning rate = {lr}", leave=False)
         for batch in pbar:
             batch = batch.to(device)
             coords = batch.x[:, :in_dim].clone()   # assume first two columns are coords
@@ -145,8 +203,8 @@ def train_model(model, train_dl, valid_dl, test_dl,
 
         # validation
         val_loss, val_acc = evaluate(model, valid_dl, out_dim, in_dim, device, known_prob=0.0)
-        print(f"Epoch {epoch:02d} | train_loss={epoch_loss:.4f} train_acc={epoch_acc:.4f} | "
-              f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
+        duration = time() - st
+        print(f"Epoch {epoch:02d}/{epochs} | train_loss={epoch_loss:.4f} train_acc={epoch_acc:.4f} || val_loss={val_loss:.4f} val_acc={val_acc:.4f} || took: {duration:.2f}s")
 
         # track best validation model
         if val_acc > best_val_acc:

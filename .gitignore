@@ -178,3 +178,4 @@ pyrightconfig.json
 *.json
 *.mp4
 *.jpg
+*.pt
